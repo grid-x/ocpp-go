@@ -159,7 +159,7 @@ func (suite *OcppJTestSuite) TestCentralSystemInvalidMessageHook() {
 	require.NoError(t, err)
 	invalidMessage := fmt.Sprintf("[2,\"%v\",\"%s\",%v]", mockID, MockFeatureName, string(serializedPayload))
 	// Go >= 1.27 omits the struct name in encoding/json errors, so match loosely
-	expectedErrorPattern := fmt.Sprintf(`^\[4,"%v","%v","json: cannot unmarshal number into Go struct field .*mockValue of type string",\{\}\]$`, mockID, suite.centralSystem.Endpoint.FormatError)
+	expectedErrorPattern := fmt.Sprintf(`^\[4,"%v","%v","json: cannot unmarshal number into Go struct field .*mockValue of type string",\{\}\]$`, mockID, ocppj.FormatErrorForDialect(suite.centralSystem.Endpoint.Dialect))
 	writeHook := suite.mockServer.On("Write", mockChargePointId, mock.Anything).Return(nil).Run(func(args mock.Arguments) {
 		data := args.Get(1).([]byte)
 		assert.Regexp(t, expectedErrorPattern, string(data))
@@ -180,7 +180,7 @@ func (suite *OcppJTestSuite) TestCentralSystemInvalidMessageHook() {
 	err = suite.mockServer.MessageHandler(mockChargePoint, []byte(invalidMessage))
 	ocppErr, ok := err.(*ocpp.Error)
 	require.True(t, ok)
-	assert.Equal(t, suite.centralSystem.Endpoint.FormatError, ocppErr.Code)
+	assert.Equal(t, ocppj.FormatErrorForDialect(suite.centralSystem.Endpoint.Dialect), ocppErr.Code)
 	// Setup hook 2
 	mockError := ocpp.NewError(ocppj.InternalError, "custom error", mockID)
 	expectedError := fmt.Sprintf("[4,\"%v\",\"%v\",\"%v\",{}]", mockError.MessageId, mockError.Code, mockError.Description)

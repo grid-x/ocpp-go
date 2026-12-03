@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"slices"
+	"sync"
 	"testing"
 
 	ut "github.com/go-playground/universal-translator"
@@ -29,7 +31,6 @@ type MockWebSocket struct {
 
 func (websocket MockWebSocket) ID() string {
 	return websocket.id
-
 }
 
 func (websocket MockWebSocket) RemoteAddr() net.Addr {
@@ -375,6 +376,9 @@ func (suite *OcppJTestSuite) SetupTest() {
 	suite.serverRequestMap = ocppj.NewFIFOQueueMap(queueCapacity)
 	suite.serverDispatcher = ocppj.NewDefaultServerDispatcher(suite.serverRequestMap)
 	suite.centralSystem = ocppj.NewServer(suite.mockServer, suite.serverDispatcher, nil, mockProfile)
+	defaultDialect := ocpp.V16 // set default to version 1.6 format error *for test only
+	suite.centralSystem.SetDialect(defaultDialect)
+	suite.chargePoint.SetDialect(defaultDialect)
 }
 
 func (suite *OcppJTestSuite) TearDownTest() {
@@ -404,8 +408,6 @@ func (suite *OcppJTestSuite) TestGetProfileForFeature() {
 	assert.NotNil(t, profile)
 	assert.Equal(t, "mock", profile.Name)
 }
-
-//func (suite *OcppJTestSuite) TestAddFeature
 
 func (suite *OcppJTestSuite) TestGetProfileForInvalidFeature() {
 	t := suite.T()
@@ -535,7 +537,7 @@ func (suite *OcppJTestSuite) TestParseMessageInvalidLength() {
 	protoErr := err.(*ocpp.Error)
 	require.NotNil(t, protoErr)
 	assert.Equal(t, "", protoErr.MessageId)
-	assert.Equal(t, ocppj.FormationViolation, protoErr.Code)
+	assert.Equal(t, ocppj.FormatErrorType(suite.chargePoint), protoErr.Code)
 	assert.Equal(t, "Invalid message. Expected array length >= 3", protoErr.Description)
 }
 
@@ -553,7 +555,7 @@ func (suite *OcppJTestSuite) TestParseMessageInvalidTypeId() {
 	protoErr := err.(*ocpp.Error)
 	require.NotNil(t, protoErr)
 	assert.Equal(t, "", protoErr.MessageId)
-	assert.Equal(t, ocppj.FormationViolation, protoErr.Code)
+	assert.Equal(t, ocppj.FormatErrorType(suite.chargePoint), protoErr.Code)
 	assert.Equal(t, fmt.Sprintf("Invalid element %v at 0, expected message type (int)", invalidTypeId), protoErr.Description)
 }
 
@@ -570,7 +572,7 @@ func (suite *OcppJTestSuite) TestParseMessageInvalidMessageId() {
 	protoErr := err.(*ocpp.Error)
 	require.NotNil(t, protoErr)
 	assert.Equal(t, "", protoErr.MessageId)
-	assert.Equal(t, ocppj.FormationViolation, protoErr.Code)
+	assert.Equal(t, ocppj.FormatErrorType(suite.chargePoint), protoErr.Code)
 	assert.Equal(t, fmt.Sprintf("Invalid element %v at 1, expected unique ID (string)", invalidMessageId), protoErr.Description)
 }
 
@@ -625,7 +627,7 @@ func (suite *OcppJTestSuite) TestParseMessageInvalidCall() {
 	protoErr := err.(*ocpp.Error)
 	require.NotNil(t, protoErr)
 	assert.Equal(t, messageId, protoErr.MessageId)
-	assert.Equal(t, ocppj.FormationViolation, protoErr.Code)
+	assert.Equal(t, ocppj.FormatErrorType(suite.chargePoint), protoErr.Code)
 	assert.Equal(t, "Invalid Call message. Expected array length 4", protoErr.Description)
 }
 
@@ -644,8 +646,8 @@ func (suite *OcppJTestSuite) TestParseMessageInvalidActionCall() {
 	require.Error(t, err)
 	protoErr := err.(*ocpp.Error)
 	require.NotNil(t, protoErr)
-	assert.Equal(t, protoErr.MessageId, "") // unique id is never set after invalid type cast return
-	assert.Equal(t, ocppj.FormationViolation, protoErr.Code)
+	assert.Equal(t, protoErr.MessageId, messageId) // unique id is returned even after invalid type cast error
+	assert.Equal(t, ocppj.FormatErrorType(suite.chargePoint), protoErr.Code)
 	assert.Equal(t, "Invalid element 42 at 2, expected action (string)", protoErr.Description)
 }
 
@@ -680,7 +682,7 @@ func (suite *OcppJTestSuite) TestParseMessageInvalidCallError() {
 	protoErr := err.(*ocpp.Error)
 	require.NotNil(t, protoErr)
 	assert.Equal(t, messageId, protoErr.MessageId)
-	assert.Equal(t, ocppj.FormationViolation, protoErr.Code)
+	assert.Equal(t, ocppj.FormatErrorType(suite.chargePoint), protoErr.Code)
 	assert.Equal(t, "Invalid Call Error message. Expected array length >= 4", protoErr.Description)
 }
 
@@ -701,7 +703,7 @@ func (suite *OcppJTestSuite) TestParseMessageInvalidRawErrorCode() {
 	protoErr := err.(*ocpp.Error)
 	require.NotNil(t, protoErr)
 	assert.Equal(t, protoErr.MessageId, "") // unique id is never set after invalid type cast return
-	assert.Equal(t, ocppj.FormationViolation, protoErr.Code)
+	assert.Equal(t, ocppj.FormatErrorType(suite.chargePoint), protoErr.Code)
 	assert.Equal(t, "Invalid element 42 at 2, expected rawErrorCode (string)", protoErr.Description)
 }
 
@@ -787,43 +789,53 @@ func (suite *OcppJTestSuite) TestParseCall() {
 	assert.Equal(t, mockValue, mockRequest.MockValue)
 }
 
-//TODO: implement further ocpp-j protocol tests
+// TODO: implement further ocpp-j protocol tests
 
+// testLogger records every log call. It never blocks: the logger is package-wide, so goroutines
+// left over from earlier tests (dispatcher message pumps logging timeouts) may log through it
+// while a test runs, and a blocking logger would deadlock them and the test.
 type testLogger struct {
-	c chan string
+	mu      sync.Mutex
+	entries []string
 }
 
-func (l *testLogger) Debug(args ...interface{}) {
-	l.c <- "debug"
+func (l *testLogger) record(level, format string, args ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.entries = append(l.entries, level+": "+fmt.Sprintf(format, args...))
 }
+
+func (l *testLogger) Debug(args ...interface{}) { l.record("debug", "%s", fmt.Sprint(args...)) }
 func (l *testLogger) Debugf(format string, args ...interface{}) {
-	l.c <- "debugf"
+	l.record("debugf", format, args...)
 }
-func (l *testLogger) Info(args ...interface{}) {
-	l.c <- "info"
-}
+func (l *testLogger) Info(args ...interface{}) { l.record("info", "%s", fmt.Sprint(args...)) }
 func (l *testLogger) Infof(format string, args ...interface{}) {
-	l.c <- "infof"
+	l.record("infof", format, args...)
 }
-func (l *testLogger) Error(args ...interface{}) {
-	l.c <- "error"
-}
+func (l *testLogger) Error(args ...interface{}) { l.record("error", "%s", fmt.Sprint(args...)) }
 func (l *testLogger) Errorf(format string, args ...interface{}) {
-	l.c <- "errorf"
+	l.record("errorf", format, args...)
+}
+
+func (l *testLogger) Entries() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.entries)
 }
 
 func (suite *OcppJTestSuite) TestLogger() {
 	t := suite.T()
-	logger := testLogger{c: make(chan string, 1)}
+	logger := &testLogger{}
 	// Test with custom logger
-	ocppj.SetLogger(&logger)
+	ocppj.SetLogger(logger)
 	defer ocppj.SetLogger(&logging.VoidLogger{})
-	// Expect an error
+	// A response without a pending request is discarded and logged
 	arr, err := ocppj.ParseRawJsonMessage([]byte("[3,\"1234\",{}]"))
 	require.NoError(t, err)
 	_, _ = suite.chargePoint.ParseMessage(arr, suite.chargePoint.RequestState)
-	s := <-logger.c
-	assert.Equal(t, "infof", s)
+	// Other goroutines may log in between, so look for this call's entry instead of the first one.
+	assert.Contains(t, logger.Entries(), "infof: No previous request 1234 sent. Discarding response message")
 	// Nil logger must cause a panic
 	assertPanic(t, func() {
 		ocppj.SetLogger(nil)
